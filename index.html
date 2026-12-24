@@ -500,6 +500,7 @@ let ceilingY = null;    // верх модели — уровень «потол
 let ceilB = null;       // границы крыши {minX,maxX,minZ,maxZ}
 let flyB = null;        // границы полёта {minX,maxX,minZ,maxZ,minY,maxY}
 let flyStart = null;    // откуда начинается полёт
+let windowView = null; // стартовая камера у окон: позиция и направление в комнату
 let intro = null;       // стартовый вид { pos }: камера в центре помещения, смотрит вниз; null — вид закончился
 let mode = 'fly';       // 'floor' | 'ceiling' | 'fly' — старт в полёте
 /* схема джойстиков в полёте: 'quad' — как на квадрокоптере (Mode 2),
@@ -866,6 +867,35 @@ function eyeHeight() {
 /* Стартовый вид: камера в центре помещения (центр габарита модели) и смотрит вниз под углом 30°.
    Действует, пока игрок не сдвинулся; первое движение / C / R возвращают камеру в выбранный режим. */
 const INTRO_PITCH = THREE.MathUtils.degToRad(-30);
+
+/* Ищем окна по вертикальным тонким мешам. Выбираем ближайшее к центру окно,
+   камера ставится от окна внутрь комнаты на 5 м и смотрит вниз под 45°. */
+function findWindowView(root, wb) {
+  const center = wb.getCenter(new THREE.Vector3());
+  const candidates = [];
+  root.traverse((o) => {
+    if (!o.isMesh || !o.visible || o.name.startsWith('col_')) return;
+    const b = new THREE.Box3().setFromObject(o);
+    const d = b.getSize(new THREE.Vector3());
+    const thin = Math.min(d.x, d.z);
+    const wide = Math.max(d.x, d.z);
+    if (d.y < 0.65 || wide < 0.45 || thin > 0.35) return;
+    const c = b.getCenter(new THREE.Vector3());
+    const vertical = d.x < d.z ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+    const toward = new THREE.Vector3(center.x - c.x, 0, center.z - c.z);
+    if (toward.lengthSq() < 0.01) return;
+    toward.normalize();
+    if (Math.abs(toward.dot(vertical)) < 0.35) return;
+    candidates.push({ c, toward, score: c.distanceToSquared(center) });
+  });
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => a.score - b.score);
+  const best = candidates[0];
+  /* Ставим камеру на высоте 4,5 м и направляем её так, чтобы взгляд был именно
+     от окон в сторону центра комнаты, с наклоном вниз на 45°. */
+  return { pos: best.c.clone(), dir: best.toward.clone() };
+}
+
 function setupIntroView() {
   if (!modelBox) return;
   intro = { pos: modelBox.getCenter(new THREE.Vector3()) };
@@ -1439,7 +1469,7 @@ loader.load(MODEL, (gltf) => {
     flyB = { minX: wb.min.x - 3, maxX: wb.max.x + 3,
              minZ: wb.min.z - 3, maxZ: wb.max.z + 3,
              minY: wb.min.y + 0.2, maxY: wb.max.y + 15 };
-    flyStart = new THREE.Vector3(wc.x, wb.min.y + 5, wc.z);
+    flyStart = new THREE.Vector3(wc.x, wb.min.y + 4.5, wc.z);
 
     /* пол и старт — лучами вниз по сетке, а не по низу/центру габарита */
     const spot = SPAWN_MANUAL
@@ -1470,9 +1500,21 @@ loader.load(MODEL, (gltf) => {
   }
 
   /* старт — в режиме «потолок» (камера на крыше объекта); C переключает: потолок → пол → полёт */
-  flyStart.y = floorLevel + 5;
+  windowView = findWindowView(root, modelBox);
+  if (windowView) {
+    /* точка старта: у окна на высоте 4,5 м от пола */
+    flyStart.set(windowView.pos.x + windowView.dir.x * 0.35,
+                 floorLevel + 4.5,
+                 windowView.pos.z + windowView.dir.z * 0.35);
+  } else {
+    flyStart.y = floorLevel + 4.5;
+  }
   setMode('fly');
-  pitch = pitchS = -Math.PI / 2 + 0.12;
+  pitch = pitchS = -Math.PI / 4;
+  if (windowView) {
+    feet.copy(flyStart);
+    yaw = yawS = Math.atan2(-windowView.dir.x, -windowView.dir.z);
+  }
   intro = null;
 
   /* сноски — только свои: восстанавливаем те, что пользователь поставил в прошлый раз */
@@ -2024,8 +2066,19 @@ setLamp(false);   // старт — с выключенным фонариком
 /* домик между кружками — вернуться на старт (то же, что клавиша R) */
 function resetToStart() {
   leaveIntro();
-  feet.copy(mode === 'fly' ? flyStart : spawn);
   vy = 0;
+
+  /* «Домой» в полёте — возвращаем стартовый ракурс: от окон в сторону комнаты под 45° вниз */
+  if (mode === 'fly' && windowView) {
+    feet.set(windowView.pos.x + windowView.dir.x * 0.35,
+             floorLevel + 4.5,
+             windowView.pos.z + windowView.dir.z * 0.35);
+    yaw = yawS = Math.atan2(-windowView.dir.x, -windowView.dir.z);
+    pitch = pitchS = -Math.PI / 4;
+    return;
+  }
+
+  feet.copy(mode === 'fly' ? flyStart : spawn);
 }
 $homeBtn.addEventListener('click', (e) => { e.stopPropagation(); resetToStart(); });
 
@@ -2251,6 +2304,11 @@ renderer.setAnimationLoop(() => {
     _vrFwd.set(0, 0, -1).applyQuaternion(_vrHead);
     yaw   = yawS = Math.atan2(-_vrFwd.x, -_vrFwd.z);
     pitch = pitchS = Math.max(-1.45, Math.min(1.45, Math.asin(Math.max(-1, Math.min(1, _vrFwd.y)))));
+  }
+
+  if (mode === 'fly' && windowView) {
+    yaw = yawS = Math.atan2(-windowView.dir.x, -windowView.dir.z);
+    pitch = pitchS = -Math.PI / 4;
   }
 
   if (ready && (locked || isTouch || stickAny || vrMode || gyroMode)) {
